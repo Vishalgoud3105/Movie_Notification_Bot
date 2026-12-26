@@ -25,6 +25,8 @@ from watcher.telegram import poll_commands, wants_report
 
 def demo():
     from watcher import llm
+    from watcher.movies import actions
+    actions.HOME_CITY = "hyderabad"                  # the lifecycle tests name no city; asking is tested on its own
     os.environ.pop("GROQ_API_KEY", None)      # tests below assume Mistral is the only provider
     llm.LLM_PROVIDER = "mistral"
     bms.VENUES, bms.FORMAT, bms.LANGUAGE = [], "4DX 3D", "English"   # never read .env
@@ -134,6 +136,8 @@ def demo():
     demo_llm_calendar()
     demo_dates_parse()
     demo_token_redacted()
+    demo_city_resolution()
+    demo_city_is_asked_for()
     demo_llm_fallback_chain()
     demo_llm_providers()
     from tests.test_assistant import demo as demo_assistant
@@ -318,6 +322,61 @@ def demo_token_redacted():
     fake = "123456:FAKE-token_for_test"
     text = telegram._redact("Max retries exceeded with url: /bot%s/getUpdates" % fake, fake)
     assert fake not in text and "<token>" in text
+
+
+def demo_city_resolution():
+    """26 Dec 2026: Avengers Doomsday bookings were open for days and the bot reported "not open". The city saved
+    as "hyd" pointed the watch at District's city-less page, which lists no cinemas."""
+    from watcher.movies import search
+
+    base = "https://www.district.in/movies/avengers-doomsday-movie-tickets"
+    good = base + "-in-hyderabad-MV176735"
+    assert search.city_url(base + "-MV176735", "Hyderabad") == good and search.city_url("u", "x") == "u"
+    real = search.catalogue, search._missing_page
+    search.catalogue = lambda session=None: [("176735", "avengers-doomsday", {"_default": base + "-MV176735"}),
+                                             ("2", "other", {"hyderabad": "https://www.district.in/movies/other-movie-tickets-in-hyderabad-MV2"})]
+    search._missing_page = lambda url, session=None: "-in-hyderabad-" not in url     # District: 404 for unknown
+    try:
+        assert search.find("Avengers Doomsday", "hyd")["url"] == good, "short form -> District's city, never city-less"
+        assert search.find("Avengers Doomsday", "khairatabad")["url"] is None, "unknown city: ask, don't guess"
+        assert search.find("Avengers Doomsday", "")["url"] is None, "no city: ask"
+    finally:
+        search.catalogue, search._missing_page = real
+
+
+def demo_city_is_asked_for():
+    """No city, or one District does not know: the bot asks, keeps what it was told, and never scans a city-less
+    page. A stored watch like that asks its chat once instead of reporting "not open"."""
+    import tempfile
+    from watcher.assistant import memory
+    from watcher.movies import actions, runner, search, state as sm, watchspec
+    keep = (search.find, search.resolve_city, actions.HOME_CITY, runner.HOME_CITY, runner.scan, runner.reply_to,
+            watchspec.WATCH_FILE, sm.STATE_FILE)
+    watchspec.WATCH_FILE = os.path.join(tempfile.gettempdir(), "_city_watch.json")
+    sm.STATE_FILE = os.path.join(tempfile.gettempdir(), "_city_state.json")
+    for f in (watchspec.WATCH_FILE, sm.STATE_FILE):
+        if os.path.exists(f):
+            os.remove(f)
+    sent, scans = [], []
+    search.find = lambda title, city=None, session=None: {"title": "Film", "movie_id": "1", "city": None, "url": None}
+    actions.HOME_CITY = runner.HOME_CITY = ""
+    runner.reply_to = lambda chat, text: sent.append(text) or True
+    runner.scan = lambda session: scans.append(1) or ({}, [], None)
+    try:
+        r = actions.watch(5, {"title": "Film", "dates": ["2027-01-02"]})
+        assert "Which city" in r.text and r.pending["missing"] == ["city"] and r.pending["args"]["dates"], r.text
+        search.resolve_city = lambda *a, **k: None
+        watchspec.start({"title": "Film", "url": "https://www.district.in/movies/film-movie-tickets-MV1", "city": None,
+                         "dates": ["2027-01-02"], "format": "", "language": "", "venues": [], "time_from": "00:00",
+                         "time_to": "23:59", "chat_id": 5})
+        runner.run_cycle(sm.load_state(), None)
+        runner.run_cycle(sm.load_state(), None)
+        assert len(sent) == 1 and "Which city" in sent[0] and not scans, (sent, scans)
+        assert memory.get_pending(5).missing == ("city",)
+    finally:
+        (search.find, search.resolve_city, actions.HOME_CITY, runner.HOME_CITY, runner.scan, runner.reply_to,
+         watchspec.WATCH_FILE, sm.STATE_FILE) = keep
+        memory.reset()
 
 
 def demo_llm_fallback_chain():
@@ -709,11 +768,8 @@ def demo_brain():
     real_find, search.find = search.find, lambda *a, **k: None
     assert "couldn't find" in actions.watch(chat_id, {"title": "a film that does not exist", "dates": ["2026-08-08"]}).text.lower()
 
-    # live events are declined honestly rather than half-supported
-    assert search.looks_like_event("Coldplay concert")
-    assert search.looks_like_event("India vs Australia cricket match")
-    assert not search.looks_like_event("Spider-Man: Brand New Day")
-    assert "live event" in actions.watch(chat_id, {"title": "Coldplay concert", "dates": ["2026-08-08"]}).text.lower()
+    # no word list decides what is a film: "The Diplomat" (ipl) and "The Tourist" (tour) used to be refused
+    assert not hasattr(search, "looks_like_event")
 
     # found, but no dates given -> ask, do not guess
     search.find = lambda *a, **k: {"title": "Some Film", "url": "https://x/y",

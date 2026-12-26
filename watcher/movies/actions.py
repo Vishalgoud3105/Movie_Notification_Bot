@@ -17,12 +17,6 @@ from .messages import live_report, pretty_date, pretty_spec
 from ..assistant.outcomes import Outcome
 from ..assistant.registry import ExecResult
 
-# Words that only ever name a screen/seat format. A "title" made ONLY of these is a format the model misfiled
-# (live matrix: "infinity vision 4dx3d at irrum manzil" became a watch titled "Infinity Vision 4Dx3D"). A prompt
-# rule was not enough; this is the guarantee. # ponytail: "ice"/"gold" are left out - they are also real titles.
-_FORMAT_ONLY = frozenset("4dx 4dx3d 3d 2d imax dolby atmos screenx mx4d epiq infinity vision icity luxe pxl onyx insignia "
-                         "playhouse superplex".split())
-
 # the fields a "change my watch" request may overwrite on an existing watch
 _EDITABLE = ("dates", "format", "language", "venues", "time_from", "time_to", "seat_category", "city")
 
@@ -67,9 +61,6 @@ def _change_target(chat_id, args):
 def watch(chat_id, args):
     """Start watching a movie, or change one already being watched."""
     title = (args.get("title") or "").strip()
-    words = re.findall(r"[a-z0-9]+", title.lower())
-    if words and all(w in _FORMAT_ONLY for w in words):
-        args, title = dict(args, title="", format=args.get("format") or title), ""
     if args.get("change_existing"):
         current, ask = _change_target(chat_id, args)
         if ask:
@@ -77,6 +68,12 @@ def watch(chat_id, args):
         if current:
             updated = dict(current)
             updated.update({k: args[k] for k in _EDITABLE if args.get(k)})
+            if args.get("city"):
+                city = search.resolve_city(args["city"], current.get("url"))
+                if not city:
+                    return ExecResult(Outcome.NEEDS_CLARIFICATION, "District has no page for the city \"%s\". Which city should I watch in?" % args["city"],
+                                      pending={"args": {k: v for k, v in args.items() if v and k != "city"}, "missing": ["city"]})
+                updated.update(city=city, url=search.city_url(current.get("url"), city), city_ok=True)
             watchspec.start(updated)
             return ExecResult(Outcome.SUCCESS, "✏️ Updated: %s\n\nStill scanning every %d minutes. Say \"status\" any time."
                               % (pretty_spec(updated), SCAN_EVERY // 60))
@@ -85,29 +82,34 @@ def watch(chat_id, args):
         return ExecResult(Outcome.NEEDS_CLARIFICATION,
                           "%sWhich movie or show should I watch? Give me a name and I'll find it." % got_text(args),
                           pending={"args": args, "missing": ["title"]})
-    if search.looks_like_event(title):
-        return ExecResult(Outcome.UNSUPPORTED_QUERY,
-                          "That looks like a live event rather than a film. I can only watch movie showtimes right "
-                          "now - District's event pages use a different structure I haven't taught the watcher to read yet.")
-
-    city = (args.get("city") or HOME_CITY).lower()
-    assumed_city = not args.get("city")
+    city = (args.get("city") or HOME_CITY or "").lower()      # HOME_CITY is blank unless the owner set it
+    assumed_city = bool(city) and not args.get("city")
     hit = search.find(title, city)
     if not hit:
         # keep everything except the title that didn't resolve: retyping the right name must not
         # mean giving the dates and the venue again
         return ExecResult(Outcome.NEEDS_CLARIFICATION,
-                          "I couldn't find \"%s\" on District. Check the spelling, or it may not be listed yet." % title,
+                          "I couldn't find a movie called \"%s\" on District. Check the spelling - it may also not be listed yet. "
+                          "I only watch movies, not live events." % title,
                           pending={"args": {k: v for k, v in args.items() if v and k != "title"}, "missing": ["title"]})
 
     dates = args.get("dates") or []
+    if not city or not hit.get("url"):
+        listed = ", ".join(c.title() for c in hit.get("cities") or [])          # live from District, not our list
+        why = "District has no page for the city \"%s\". " % city if city else ""
+        if why and listed:
+            why += "It lists %s among others. " % listed
+        ask = "Which city should I watch in%s?" % ("" if dates else ", and on which dates")
+        return ExecResult(Outcome.NEEDS_CLARIFICATION, "%sFound %s. %s" % (why, hit["title"], ask),
+                          pending={"args": {k: v for k, v in dict(args, title=hit["title"]).items() if v and k != "city"},
+                                   "missing": ["city"] if dates else ["city", "dates"]})
     if not dates:
         return ExecResult(Outcome.NEEDS_CLARIFICATION,
                           "Found %s. Which dates should I watch?" % hit["title"],
-                          pending={"args": dict(args, title=hit["title"]), "missing": ["dates"]})
+                          pending={"args": dict(args, title=hit["title"], city=city), "missing": ["dates"]})
 
     new = {
-        "title": hit["title"], "url": hit["url"], "city": hit["city"] or args.get("city"),
+        "title": hit["title"], "url": hit["url"], "city": hit["city"], "city_ok": True,
         "movie_id": hit["movie_id"], "dates": dates,
         "format": args.get("format") or "", "language": args.get("language") or "",
         "venues": args.get("venues") or [],
@@ -123,8 +125,8 @@ def watch(chat_id, args):
     if existing:
         new["id"] = existing["id"]
     watchspec.start(new)
-    note = ("\n\n(You didn't name a city, so I assumed %s - say \"watch it in Mumbai\" to change that.)"
-            % city.title()) if assumed_city else ""
+    note = ("\n\n(You didn't name a city, so I used your home city, %s. Tell me another to change it.)"
+            % new["city"].title()) if assumed_city else ""
     return ExecResult(Outcome.SUCCESS,
                       "🎯 Watching: %s\n\nI'll scan every %d minutes and ping you the moment it appears. "
                       "Say \"status\" any time.%s" % (pretty_spec(new), SCAN_EVERY // 60, note))

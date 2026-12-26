@@ -31,6 +31,29 @@ def _send_to_owning_chat(spec, text):
     return send_telegram(text)
 
 
+def _check_city(spec, state, seen):
+    """A watch saved before city checking may point at a page that can never list a show. Resolve its city with
+    District once and save it; if that fails, ASK the chat (once) instead of scanning an empty page forever."""
+    from . import watchspec
+    from .search import MOVIE_URL, city_url, resolve_city
+    if spec.get("city_ok") or not MOVIE_URL.match(spec.get("url") or ""):
+        return spec
+    city = resolve_city(spec.get("city") or HOME_CITY, spec["url"])
+    if city:
+        spec = dict(spec, city=city, url=city_url(spec["url"], city), city_ok=True)
+        watchspec.update(spec)
+        return spec
+    key = "%s|city" % spec["id"]
+    question = "I can't watch %s: I don't know which city. Which city should I watch in?" % spec.get("title")
+    if key not in seen and _send_to_owning_chat(spec, "⚠️ " + question):
+        seen.add(key)
+        if spec.get("chat_id") is not None:            # so a bare "<city>" reply completes this watch
+            from ..assistant import memory
+            keep = ("title", "dates", "format", "language", "venues", "time_from", "time_to", "seat_category")
+            memory.set_pending(spec["chat_id"], "watch_movie", {k: spec[k] for k in keep if spec.get(k)}, ("city",), question)
+    return None
+
+
 def boot():
     """Log what's currently being watched.
 
@@ -87,6 +110,9 @@ def run_cycle(state, session, jitter=False):
     combined_hits, all_broken, all_bookable = {}, [], None
 
     for spec in specs:
+        spec = _check_city(spec, state, seen)
+        if spec is None:
+            continue
         watchspec.apply(spec)
         wid = spec["id"]
         now = dt.datetime.now(IST)
@@ -195,6 +221,15 @@ def test_run():
     # IST, not the host clock: on a UTC machine date.today() is yesterday for
     # most of the Indian evening, and showtime dates are Indian dates.
     today = dt.datetime.now(IST).strftime("%Y%m%d")
+    if use_district and not district.DISTRICT_URL:          # no sample film in the code: take one District lists today
+        from .search import catalogue, city_url
+        films = catalogue(session)
+        if not (films and HOME_CITY):
+            sys.exit("TEST: set HOME_CITY (or DISTRICT_URL) so there is a page to probe")
+        global DISTRICT_URL, MOVIE_NAME
+        _, film, cities = films[0]
+        DISTRICT_URL = district.DISTRICT_URL = city_url(next(iter(cities.values())), HOME_CITY)
+        MOVIE_NAME = film.replace("-", " ").title()
     probe = get(session, today)
     if probe is None:
         sys.exit("TEST FAILED: could not reach %s - the watcher would not work" % SITE)

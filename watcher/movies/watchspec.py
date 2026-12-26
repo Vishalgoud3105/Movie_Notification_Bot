@@ -111,6 +111,11 @@ def apply(spec):
     return spec
 
 
+def update(spec):
+    """Save a corrected spec WITHOUT forgetting what was already alerted (start() does that)."""
+    _save([spec if w.get("id") == spec.get("id") else w for w in _load_raw()])
+
+
 def start(spec):
     """Begin watching a new movie, or update one already being watched (its
     `id` is in `spec`) rather than creating a duplicate."""

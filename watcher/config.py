@@ -29,7 +29,7 @@ if os.path.exists(DOTENV):
 # Used when a chat request does not name a city. Domain-agnostic: movies fall
 # back to it for District's city page, bus falls back to it when a route names
 # only a destination ("watch the cheapest bus to Bangalore").
-HOME_CITY = os.environ.get("HOME_CITY", "hyderabad").strip().lower()
+HOME_CITY = os.environ.get("HOME_CITY", "").strip().lower()
 
 
 # Mistral powers understanding messages and phrasing replies - never detection.

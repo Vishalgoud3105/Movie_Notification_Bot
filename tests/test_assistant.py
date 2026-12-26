@@ -67,6 +67,8 @@ class Env:
                 os.remove(os.path.join(trace.LOG_DIR, name))
         llm._call = self.fake
         os.environ["MISTRAL_API_KEY"] = "test"
+        from watcher.movies import actions
+        self.home, actions.HOME_CITY = actions.HOME_CITY, "hyderabad"
         search.find = lambda title, city=None, session=None: {
             "title": title.title(), "url": "https://x/" + title, "city": "hyderabad",
             "movie_id": title.lower(), "cities": []}
@@ -75,6 +77,8 @@ class Env:
         return self
 
     def __exit__(self, *exc):
+        from watcher.movies import actions
+        actions.HOME_CITY = self.home
         (llm._call, movie_ws.WATCH_FILE, bus_ws.WATCH_FILE, search.find, abhibus.resolve, trace.LOG_DIR, key) = self.keep
         if key is None:
             os.environ.pop("MISTRAL_API_KEY", None)
@@ -513,17 +517,15 @@ def demo_final_matrix_regressions():
     """From the final live run (24 Nov 2026): three failures only real models produce."""
     d1, d2 = _days()
     with Env() as e:
-        # a "title" of only screen-format words is a format: nothing is looked up, nothing started, venue/dates kept
-        looked_up = []
+        # District's search, not a word list, decides what is a film: a format name finds nothing and is asked about
         real_find = search.find
-        search.find = lambda *a, **k: looked_up.append(a) or real_find(*a, **k)
+        search.find = lambda title, city=None, session=None: None
         e.fake.plan = lambda p: _movie(title="Infinity Vision 4Dx3D", venues=["irrum manzil"], dates=[d1.isoformat()])
         r = e.say(70, "only infinity vision 4dx3d at irrum manzil on %d %s" % (d1.day, d1.strftime("%B")))
-        assert "Which movie" in r and "infinity vision 4dx3d" in r.lower() and movie_ws.load_all(70) == [] and not looked_up, (r, looked_up)
-        pend = memory.get_pending(70).args
-        assert pend["format"].lower() == "infinity vision 4dx3d" and pend["venues"] == ["irrum manzil"] and not pend.get("title"), pend
-        e.fake.plan = lambda p: _movie(title="Avengers Doomsday")
-        assert "Watching" in e.say(70, "Avengers Doomsday") and movie_ws.load_all(70)[0]["format"].lower() == "infinity vision 4dx3d"
+        assert "couldn't find" in r and movie_ws.load_all(70) == [], r
+        assert memory.get_pending(70).args["venues"] == ["irrum manzil"]
+        looked_up = []
+        search.find = lambda *a, **k: looked_up.append(a) or real_find(*a, **k)
         # a real title that merely contains a format word is still a title
         e.fake.plan = lambda p: _movie(title="Ice Age", dates=[d1.isoformat()])
         assert "Watching" in e.say(71, "ice age on %d %s" % (d1.day, d1.strftime("%B"))) and looked_up

@@ -7,7 +7,7 @@ perfectly healthy.
 
 Movies only for now. District also has /events (concerts, sports), but those
 pages do not use the movieSessions/arrangedSessions structure the reader parses,
-so claiming support would be a lie - see `looks_like_event`.
+so claiming support would be a lie.
 """
 
 import difflib
@@ -23,14 +23,51 @@ LISTING = "https://www.district.in/movies"
 # /movies/<slug>-movie-tickets[-in-<city>]-MV<id>
 LINK = re.compile(r'/movies/([a-z0-9\-]+?)-movie-tickets(?:-in-([a-z0-9\-]+))?-MV(\d+)')
 
-EVENT_WORDS = ("concert", "gig", "tour", "festival", "match", "cricket", "ipl",
-               "stand-up", "standup", "comedy show", "sports")
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
 
 
-def looks_like_event(title):
-    """True if this is probably not a movie, so we can say so honestly."""
-    t = (title or "").lower()
-    return any(w in t for w in EVENT_WORDS)
+MOVIE_URL = re.compile(r"(.*?/movies/[a-z0-9\-]+?-movie-tickets)(?:-in-[a-z0-9\-]+)?-(MV\d+)")
+
+
+def city_url(url, city):
+    """`url` forced onto `city`'s District page.
+
+    The page WITHOUT "-in-<city>" lists no cinemas at all, so a watch pointed at it reports "not open" forever.
+    That is how the Avengers Doomsday bookings of 26/27 Dec 2026 were missed (confirmed from the server's saved
+    watch and logs): District had not linked the city when the watch was made and find() fell back to that page.
+    """
+    m = MOVIE_URL.match(url or "")
+    return "%s-in-%s-%s" % (m.group(1), slug(city), m.group(2)) if m and slug(city) else url
+
+
+def resolve_city(typed, url, linked=None, session=None):
+    """The city name District uses for what the user typed, or None = ask them.
+
+    No city list of our own: District answers 404 for a city it does not know, so it is the judge. Tries the
+    name as typed, then the closest of the cities District links to today ("hyd" -> hyderabad).
+    """
+    want = slug(typed)
+    if not want:
+        return None
+    if not MOVIE_URL.match(url or ""):
+        return want                                      # nothing to check it against
+    if linked is None:
+        linked = {c for _, _, cities in catalogue(session) for c in cities if c != "_default"}
+    near = sorted(c for c in linked if len(want) >= 3 and c.startswith(want))
+    candidates = [want] + (near if len(near) == 1 else difflib.get_close_matches(want, sorted(linked), n=1, cutoff=0.8))
+    for c in dict.fromkeys(candidates):
+        if not _missing_page(city_url(url, c), session):
+            return c
+    return None
+
+
+def _missing_page(url, session=None):
+    """True only on a definite 404 - a network hiccup must not reject a real city."""
+    try:
+        return (session or requests).get(url, headers=BROWSER_HEADERS, timeout=30).status_code == 404
+    except requests.RequestException:
+        return False
 
 
 def catalogue(session=None):
@@ -92,13 +129,8 @@ def find(title, city=None, session=None):
         return None
 
     mv, cities = slugs[best]
-    key = (city or "").lower().replace(" ", "-") or None
-    url = (cities.get(key) or cities.get("_default")
-           or next(iter(cities.values()), None))
-    if key and key not in cities:
-        print("District has no %s page for %s; using %s"
-              % (key, best, "the default city page" if "_default" in cities
-                 else list(cities)[0]))
-    return {"title": best.replace("-", " ").title(), "url": url,
-            "city": key if key in cities else None, "movie_id": mv,
-            "cities": sorted(c for c in cities if c != "_default")}
+    any_url = cities.get("_default") or next(iter(cities.values()), None)
+    key = resolve_city(city, any_url, session=session) if city else None
+    # Only ever a page for a city District accepted; no city, or an unknown one, means url None and the caller asks.
+    return {"title": best.replace("-", " ").title(), "url": city_url(cities.get(key) or any_url, key) if key else None,
+            "city": key, "movie_id": mv, "cities": sorted(c for c in cities if c != "_default")}
