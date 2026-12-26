@@ -17,12 +17,11 @@ ENDPOINTS = [
 # EVENT_CODE / REGION_CODE / MOVIE_SLUG are read ONLY by the BookMyShow reader
 # (bms.py, SOURCE=bms) - unused with the default SOURCE=district, and BMS 403s
 # every datacenter IP anyway. They stay a single fixed movie, not per-watch.
-# EVENT_CODE must be the 4DX 3D child code, not the parent ET00447840: the
-# parent query returns only English 2D shows (each format is its own event).
-EVENT_CODE = os.environ.get("EVENT_CODE", "ET00502630")
+# Blank unless set: SOURCE=bms refuses to start without them.
+EVENT_CODE = os.environ.get("EVENT_CODE", "")
 
 
-REGION_CODE = os.environ.get("REGION_CODE", "HYD")
+REGION_CODE = os.environ.get("REGION_CODE", "")
 
 
 # DATES / TIME_FROM / TIME_TO / VENUES / FORMAT / LANGUAGE are PER-WATCH values:
@@ -67,19 +66,19 @@ LANGUAGE = os.environ.get("LANGUAGE", "")
 SOURCE = os.environ.get("SOURCE", "district").strip().lower()
 SITE = "District" if SOURCE == "district" else "BookMyShow"   # for user-facing text
 # DISTRICT_URL / MOVIE_NAME are also per-watch (each chat-set watch resolves its
-# own District page). This default is only the sample movie `--test` probes.
-DISTRICT_URL = os.environ.get(
-    "DISTRICT_URL",
-    "https://www.district.in/movies/"
-    "spider-man-brand-new-day-movie-tickets-in-hyderabad-MV194537")
+# own District page). Blank: `--test` then picks a film District lists today.
+DISTRICT_URL = os.environ.get("DISTRICT_URL", "")
 
-MOVIE_SLUG = os.environ.get("MOVIE_SLUG", "spiderman-brand-new-day")
+MOVIE_SLUG = os.environ.get("MOVIE_SLUG", "")
 
 
-MOVIE_NAME = os.environ.get("MOVIE_NAME", "Spider-Man: Brand New Day")
+MOVIE_NAME = os.environ.get("MOVIE_NAME", "")
 
 
 STATE_FILE = os.environ.get("STATE_FILE", "seen.json")
+
+if SOURCE == "bms" and not (EVENT_CODE and REGION_CODE):
+    raise ValueError("SOURCE=bms needs EVENT_CODE and REGION_CODE")
 
 
 # Stable per-install device identity. A device id that changes every run looks
@@ -105,9 +104,3 @@ HEADERS = {
     "accept-language": "en-US,en;q=0.9",
     "accept-encoding": "gzip",
 }
-
-
-# Screen-brand noise baked into venue names ("PVR Superplex Inorbit: LUXE,
-# PXL, 4DX: Cyberabad"). Dropped for readability; the format is in the header.
-SCREEN_WORDS = {"LUXE", "PXL", "4DX", "IMAX", "GOLD", "ONYX", "INSIGNIA", "PLAYHOUSE",
-                "DIRECTOR'S CUT", "SUPERPLEX", "P[XL]", "ICE", "MX4D", "EPIQ"}

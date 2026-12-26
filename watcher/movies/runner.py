@@ -8,9 +8,10 @@ import time
 import requests
 
 from .bms import fetch, shows_for
-from .sources import scan
+from .sources import OPEN, OPEN_AT, scan
 from .config import *
-from .messages import alert_text, live_report, pretty_date, shift_report
+from .district import _venue_matches
+from .messages import alert_text, live_report, open_no_match_text, pretty_date, shift_report
 from .shifts import maybe_report_shift, shift_at
 from .state import load_state, save_state
 from ..telegram import poll_commands, reply_to, send_telegram
@@ -119,14 +120,22 @@ def run_cycle(state, session, jitter=False):
 
         hits, broken, bookable = scan(session)
         combined_hits[wid] = hits
+        OPEN_AT[wid] = {"url": spec.get("url"), "open": {dc: len(c) for dc, c in OPEN.items()},
+                        "unread": {dc: True for dc in broken}, "listed": bool(bookable) or bool(broken)}
         all_broken += broken
         if bookable:
             all_bookable = bookable if not all_bookable else max(all_bookable, bookable)
 
         if tally is not None:
             entry = tally["watches"].setdefault(wid, {"title": spec.get("title"), "found": {}})
+            entry["url"] = spec.get("url")
             for date_code in DATES:
                 entry["found"][date_code] = len(hits.get(date_code, []))
+                # an unreadable date keeps its last known count and is reported as unreadable, never as locked
+                entry.setdefault("unread", {})[date_code] = date_code in broken
+                if date_code not in broken:
+                    entry.setdefault("open", {})[date_code] = len(OPEN.get(date_code) or [])
+            entry["listed"] = bool(bookable) or bool(broken)
             if bookable:
                 tally["bookable"] = all_bookable
             tally["checks"] += 1
@@ -155,6 +164,19 @@ def run_cycle(state, session, jitter=False):
         # never retry it.
         if delivered:
             seen |= {wid + "|" + k for k in all_keys}
+
+        # On sale but nothing matches the filters: SAY SO, once per date (and once more when the asked cinema
+        # appears). Staying silent here is how a wrong filter loses the tickets.
+        for dc in DATES:
+            cinemas = OPEN.get(dc) or []
+            if hits.get(dc) or not cinemas:
+                continue
+            mine = {c: f for c, f in cinemas.items() if any(_venue_matches(v, c) for v in VENUES)}
+            formats = {f for fmts in (mine or cinemas).values() for f in fmts}
+            # one alert per date, and another whenever a NEW format appears (2D often opens before 4DX)
+            keys = {"%s|open|%s|%s|%s" % (wid, dc, "venue" if mine else "any", f) for f in formats}
+            if keys - seen and _send_to_owning_chat(spec, open_no_match_text(dc, cinemas, mine)):
+                seen |= keys
 
         # Goal reached: every watched date now has shows and the alert went
         # out, so release JUST this watch and keep scanning the rest.

@@ -78,10 +78,11 @@ def demo():
                     "EventDimension": "4DX 3D"}]}, "20260808") == []
 
     # venue names must lose the screen-brand noise but keep the location
-    assert short_venue("PVR Superplex Inorbit: LUXE, PXL, 4DX: Cyberabad") \
-        == "PVR Superplex Inorbit, Cyberabad"
-    assert short_venue("PVR: Irrum Manzil, Hyderabad") == "PVR Irrum Manzil"
-    assert short_venue("AAA Cinemas: Ameerpet") == "AAA Cinemas, Ameerpet"
+    from watcher.movies import messages as mm
+    keep_url, mm.DISTRICT_URL = mm.DISTRICT_URL, "https://x/movies/f-movie-tickets-in-hyderabad-MV1"
+    assert short_venue("PVR Irrum Manzil, Khairatabad, Hyderabad") == "PVR Irrum Manzil, Khairatabad"
+    assert short_venue("AAA Cinemas, Ameerpet") == "AAA Cinemas, Ameerpet"
+    mm.DISTRICT_URL = keep_url
 
     # shift boundaries: every hour lands in exactly one shift, 00:00-07:00 in none
     at = lambda h: shift_at(dt.datetime(2026, 8, 1, h, 0, tzinfo=IST))
@@ -135,9 +136,12 @@ def demo():
     demo_alert_text()
     demo_llm_calendar()
     demo_dates_parse()
-    demo_token_redacted()
     demo_city_resolution()
+    demo_missed_booking()
+    demo_open_but_filtered_alert()
+    demo_report_states_and_token()
     demo_city_is_asked_for()
+    demo_token_redacted()
     demo_llm_fallback_chain()
     demo_llm_providers()
     from tests.test_assistant import demo as demo_assistant
@@ -316,14 +320,6 @@ def demo_dates_parse():
     assert dates.parse("26 to 28 dec", today) == ["2026-12-28"], "a range is NOT guessed into 26,27,28"
 
 
-def demo_token_redacted():
-    """requests puts the whole URL, bot token included, into its error text - it must never reach a log."""
-    from watcher import telegram
-    fake = "123456:FAKE-token_for_test"
-    text = telegram._redact("Max retries exceeded with url: /bot%s/getUpdates" % fake, fake)
-    assert fake not in text and "<token>" in text
-
-
 def demo_city_resolution():
     """26 Dec 2026: Avengers Doomsday bookings were open for days and the bot reported "not open". The city saved
     as "hyd" pointed the watch at District's city-less page, which lists no cinemas."""
@@ -342,6 +338,87 @@ def demo_city_resolution():
         assert search.find("Avengers Doomsday", "")["url"] is None, "no city: ask"
     finally:
         search.catalogue, search._missing_page = real
+
+
+def demo_missed_booking():
+    """Same incident: word order or an extra word in the venue/format must not filter out every show, and "on
+    sale but filtered out" must stay visible."""
+    from watcher.movies import district
+
+    fmt, venue = "MS INFINITY VISION 4DX-3D", "PVR Irrum Manzil, Khairatabad, Hyderabad"
+    for w in ("4DX 3D", "4dx3d infinity vision", "infinity vision 4dx3d show"):
+        assert district._format_matches(w, fmt), w
+    assert not district._format_matches("IMAX", fmt) and not district._format_matches("4DX 3D", "MS INFINITY VISION 3D")
+    assert not district._format_matches("4DX 3D", "4DX 2D")
+    assert district._venue_matches("irrum manzil hyd", venue) and not district._venue_matches("inorbit", venue)
+
+    keep = (district.DATES, district.FORMAT, district.VENUES, district.TIME_FROM, district.TIME_TO, district.SEAT_CATEGORY)
+    district.FORMAT, district.VENUES, district.SEAT_CATEGORY = "IMAX", [], ""
+    district.TIME_FROM, district.TIME_TO = "00:00", "23:59"
+    data = {"props": {"pageProps": {"data": {"serverState": {"movieSessions": {"k": {
+        "searchDate": "2026-12-27", "arrangedSessions": [{"entityName": venue, "sessions": [
+            {"scrnFmt": fmt, "showTime": "2026-12-27T14:05", "avail": 1,
+             "areas": [{"label": "4DX", "price": 479, "sAvail": 1}]}]}]}}}}}}}
+    try:
+        assert district.shows_for(data, "20261227") == []
+        assert list(district.cinemas_open(data, "20261227")) == [venue], "open must be visible even when filtered out"
+        assert not district.cinemas_open(data, "20261228"), "an answer about another day is not 'open'"
+        district.FORMAT, district.SEAT_CATEGORY = "", "infinity vision"       # a format given as a seat tier
+        assert len(district.shows_for(data, "20261227")) == 1
+    finally:
+        (district.DATES, district.FORMAT, district.VENUES, district.TIME_FROM, district.TIME_TO,
+         district.SEAT_CATEGORY) = keep
+
+
+def demo_open_but_filtered_alert():
+    """The runner must speak up (once) when booking is open and the filters match nothing."""
+    import tempfile
+    from watcher.movies import runner, state as sm, watchspec
+    venue = "PVR Irrum Manzil"
+    keep = (watchspec.WATCH_FILE, sm.STATE_FILE, runner.scan, runner.reply_to)
+    watchspec.WATCH_FILE = os.path.join(tempfile.gettempdir(), "_open_watch.json")
+    sm.STATE_FILE = os.path.join(tempfile.gettempdir(), "_open_state.json")
+    for f in (watchspec.WATCH_FILE, sm.STATE_FILE):
+        if os.path.exists(f):
+            os.remove(f)
+    sent, formats = [], ["2D"]
+    runner.reply_to = lambda chat, text: sent.append(text) or True
+
+    def scan(session):
+        runner.OPEN.clear()
+        runner.OPEN["20261227"] = {venue: {f: ["7:00 PM"] for f in formats}}
+        return {"20261227": []}, [], "20261230"
+    runner.scan = scan
+    try:
+        watchspec.start({"title": "Avengers Doomsday", "url": "https://x/y", "city": "hyderabad", "movie_id": "1",
+                         "dates": ["2026-12-27"], "format": "IMAX", "language": "", "venues": ["irrum manzil"],
+                         "time_from": "00:00", "time_to": "23:59", "chat_id": 1})
+        runner.run_cycle(sm.load_state(), None)
+        runner.run_cycle(sm.load_state(), None)
+        assert len(sent) == 1 and "BOOKING IS OPEN" in sent[0] and "IMAX" in sent[0] and "2D: 7:00 PM" in sent[0], sent
+        formats.append("4DX-3D")                      # a new format appears later: tell them again
+        runner.run_cycle(sm.load_state(), None)
+        runner.run_cycle(sm.load_state(), None)
+        assert len(sent) == 2 and "4DX-3D" in sent[1], sent
+        assert watchspec.load_all(), "the watch keeps running for the exact match"
+    finally:
+        for f in (watchspec.WATCH_FILE, sm.STATE_FILE):
+            if os.path.exists(f):
+                os.remove(f)
+        watchspec.WATCH_FILE, sm.STATE_FILE, runner.scan, runner.reply_to = keep
+
+
+def demo_report_states_and_token():
+    """A date is called locked only when its page was read; """
+    from watcher.movies import messages
+
+    say = messages._state_of
+    assert say({"unread": {"d": True}, "open": {"d": 0}}, "d", 0)[0] == "❓"
+    assert say({"open": {"d": 36}}, "d", 0)[0] == "⚠️"
+    assert "lists no shows" in say({"listed": False}, "d", 0)[1]
+    assert say({"listed": True, "open": {"d": 0}}, "d", 0) == ("🔒", "not on sale yet")
+
+
 
 
 def demo_city_is_asked_for():
@@ -377,6 +454,14 @@ def demo_city_is_asked_for():
         (search.find, search.resolve_city, actions.HOME_CITY, runner.HOME_CITY, runner.scan, runner.reply_to,
          watchspec.WATCH_FILE, sm.STATE_FILE) = keep
         memory.reset()
+
+
+def demo_token_redacted():
+    """requests puts the whole URL, bot token included, into its error text - it must never reach a log."""
+    from watcher import telegram
+    fake = "123456:FAKE-token_for_test"
+    text = telegram._redact("Max retries exceeded with url: /bot%s/getUpdates" % fake, fake)
+    assert fake not in text and "<token>" in text
 
 
 def demo_llm_fallback_chain():

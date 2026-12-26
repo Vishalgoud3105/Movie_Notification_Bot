@@ -3,23 +3,15 @@
 import datetime as dt
 
 from .config import *
+from .district import url_city
 
 def short_venue(name):
-    """'PVR Superplex Inorbit: LUXE, PXL, 4DX: Cyberabad' -> 'PVR Superplex Inorbit, Cyberabad'."""
-    parts = []
-    for chunk in name.split(":"):
-        chunk = chunk.strip()
-        # drop chunks that are nothing but screen-brand names
-        if chunk and not all(w.strip().upper() in SCREEN_WORDS for w in chunk.split(",") if w.strip()):
-            parts.append(chunk)
-    # "PVR" + "Irrum Manzil" reads as one name, not two: merge a short brand prefix
-    if len(parts) > 1 and len(parts[0]) <= 4:
-        parts[:2] = ["%s %s" % (parts[0], parts[1])]
-    out = ", ".join(parts) if parts else name
-    for tail in (", Hyderabad", " Hyderabad"):
-        if out.endswith(tail):
-            out = out[: -len(tail)]
-    return out.strip(" ,")
+    """'PVR Irrum Manzil, Khairatabad, Hyderabad' on a Hyderabad watch -> without the trailing city."""
+    city = url_city(DISTRICT_URL).replace("-", " ")
+    parts = [p.strip() for p in (name or "").split(",") if p.strip()]
+    if len(parts) > 1 and city and parts[-1].lower() == city:
+        parts = parts[:-1]
+    return ", ".join(parts) or name
 
 
 def pretty_spec(spec):
@@ -98,10 +90,29 @@ def format_days(by_date):
         # city movie listing instead: always a real, correct landing page,
         # never a wrong specific one.
         lines.append("  🔗 BMS: https://in.bookmyshow.com/explore/movies-%s"
-                     % (HOME_CITY or "hyderabad").lower())
+                     % url_city(DISTRICT_URL))
         lines.append("  🔗 District: %s?fromdate=%s-%s-%s"
                      % (DISTRICT_URL, date_code[:4], date_code[4:6], date_code[6:8]))
     return lines
+
+
+def open_no_match_text(date_code, cinemas, mine):
+    """Booking is open but nothing fits the watch's filters - never leave this looking like "not open"."""
+    wanted = ", ".join(x for x in (FORMAT, ", ".join(VENUES), SEAT_CATEGORY, "%s-%s" % (TIME_FROM, TIME_TO)) if x)
+    if mine:                                   # show what IS selling there, so a wording problem is obvious
+        where = "Your cinema is selling:\n" + "\n".join(
+            "  %s - %s: %s" % (short_venue(c), f, ", ".join(t)) for c, fmts in sorted(mine.items()) for f, t in sorted(fmts.items()))
+    else:
+        where = "%d cinemas are selling (%s), none matching your cinema." % (
+            len(cinemas), ", ".join(sorted({f for fmts in cinemas.values() for f in fmts})))
+    return "\n".join([
+        "⚠️ BOOKING IS OPEN for %s on %s" % (MOVIE_NAME, pretty_date(date_code)),
+        "",
+        "Nothing matches your filters (%s)." % wanted,
+        where,
+        "Check now:",
+        "%s?fromdate=%s-%s-%s" % (DISTRICT_URL, date_code[:4], date_code[4:6], date_code[6:8]),
+    ])
 
 
 def alert_text(by_date):
@@ -119,6 +130,21 @@ def alert_text(by_date):
         "🎟️ %d show%s between %s and %s" % (n, "" if n == 1 else "s", TIME_FROM, TIME_TO),
         "⚡ GO BOOK NOW - popular shows sell out fast!",
     ] + format_days(by_date) + ["", "❌ = already sold out"])
+
+
+def _state_of(w, date_code, n):
+    """(icon, words) for one date. "Locked" is said ONLY when the page was read and has nothing on sale -
+    "could not read", "open but filtered out" and "no shows listed at all" each say so."""
+    sold_at = (w.get("open") or {}).get(date_code)
+    if n:
+        return "✅", "%d shows FOUND, alert sent!" % n
+    if (w.get("unread") or {}).get(date_code):
+        return "❓", "couldn't read District on the last check - look yourself"
+    if sold_at:
+        return "⚠️", "OPEN at %d cinemas, but none match your filters - check District" % sold_at
+    if w.get("listed") is False:
+        return "🔒", "District lists no shows for this film in your city yet"
+    return "🔒", "not on sale yet"
 
 
 def shift_report(t):
@@ -153,9 +179,10 @@ def shift_report(t):
             lines.append("🎯 Watching: %s" % w["title"])
             found = w.get("found") or {}
             for date_code, n in found.items():
-                lines.append("  %s %s - %s" % ("✅" if n else "🔒", pretty_date(date_code),
-                                               "%d shows FOUND, alert sent!" % n if n
-                                               else "no matching shows scheduled yet"))
+                lines.append("  %s %s - %s" % (_state_of(w, date_code, n)[0], pretty_date(date_code),
+                                               _state_of(w, date_code, n)[1]))
+            if w.get("url"):                       # the exact page being read, so it can be checked by hand
+                lines.append("  🔗 I'm reading: %s" % w["url"])
             if not (found and all(found.values())):
                 all_found = False
         if all_found:
@@ -174,6 +201,7 @@ def live_report(hits, broken, bookable, chat_id=None, checks=1):
     values as if they were a live default watch, or another chat's watch.
     """
     from . import watchspec
+    from .sources import OPEN_AT
     watches = watchspec.load_all(chat_id)
     if not watches:
         return "😴 No movie is being watched right now. Tell me which movie to watch."
@@ -188,6 +216,7 @@ def live_report(hits, broken, bookable, chat_id=None, checks=1):
         wid = w["id"]
         wh = (hits or {}).get(wid, {})
         tally_watches[wid] = {
+            **OPEN_AT.get(wid, {}),
             "title": w.get("title"),
             "found": {dc.replace("-", ""): len(wh.get(dc.replace("-", ""), []))
                      for dc in w.get("dates", [])},

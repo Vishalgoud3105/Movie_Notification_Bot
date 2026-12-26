@@ -79,7 +79,7 @@ def fetch(session, date_code):
                 if not m:
                     print("no __NEXT_DATA__ in the page for %s - layout changed "
                           "or a challenge page was served" % date_code)
-                    return {}
+                    return None          # unreadable is a FAILURE: it used to look like "reachable, nothing on sale"
                 return json.loads(m.group(1))
             print("HTTP %s for %s (attempt %d)" % (r.status_code, date_code, attempt + 1))
         except (requests.RequestException, ValueError) as e:
@@ -130,6 +130,52 @@ def _cheapest_area(areas, wanted_category):
     return min(priced, key=lambda a: a["price"]) if priced else None
 
 
+# words people add that name no format and no place - they must never make a filter match nothing
+_FILLER = {"show", "shows", "version", "format", "screen", "only", "in", "at", "the", "cinema", "cinemas", "theatre", "theater"}
+
+
+def _words(text):
+    return [w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if w not in _FILLER]
+
+
+def _format_matches(wanted, fmt):
+    """Every word of the wanted format appears in District's ("4dx3d infinity vision" ~ "MS INFINITY VISION 4DX-3D")."""
+    return all(squash(w) in squash(fmt) for w in _words(wanted))
+
+
+def url_city(url):
+    """'.../x-movie-tickets-in-hyderabad-MV1' -> 'hyderabad' ('' for a page with no city)."""
+    m = re.search(r"-movie-tickets-in-([a-z0-9\-]+)-MV\d+", url or "")
+    return m.group(1) if m else ""
+
+
+def _venue_matches(wanted, venue):
+    """"irrum manzil hyd" ~ "PVR Irrum Manzil, Khairatabad, Hyderabad": words that only name the watch's own
+    city (or shorten it) are not part of a cinema's name."""
+    name = squash(venue)
+    city = url_city(DISTRICT_URL)
+    words = [w for w in _words(wanted) if not (len(w) >= 3 and city.startswith(w))]
+    return all(squash(w) in name for w in words)
+
+
+def cinemas_open(data, date_code):
+    """{cinema: {format: [times]}} for everything on sale that date, ignoring every filter; {} = not on sale."""
+    block = _sessions_block(data or {})
+    if not block or (block.get("searchDate") and block["searchDate"] != to_iso(date_code)):
+        return {}
+    out = {}
+    for c in block.get("arrangedSessions") or []:
+        for s in c.get("sessions") or []:
+            fmts = out.setdefault(c.get("entityName") or "?", {})
+            times = fmts.setdefault((s.get("scrnFmt") or "?").strip(), [])
+            try:
+                t = dt.datetime.strptime(s.get("showTime") or "", "%Y-%m-%dT%H:%M") + IST_OFFSET
+                times.append(t.strftime("%I:%M %p").lstrip("0"))
+            except ValueError:
+                pass
+    return out
+
+
 def shows_for(data, date_code):
     """[(key, show)] for sessions matching the format, language, time window
     and (when set) seat category.
@@ -152,11 +198,11 @@ def shows_for(data, date_code):
     out = []
     for cinema in block.get("arrangedSessions") or []:
         venue = cinema.get("entityName") or "?"
-        if VENUES and not any(v in venue.lower() for v in VENUES):
+        if VENUES and not any(_venue_matches(v, venue) for v in VENUES):
             continue
         for s in cinema.get("sessions") or []:
             fmt = (s.get("scrnFmt") or "").strip()
-            if FORMAT and squash(FORMAT) not in squash(fmt):
+            if FORMAT and not _format_matches(FORMAT, fmt):
                 continue
 
             raw = s.get("showTime") or ""
@@ -176,8 +222,10 @@ def shows_for(data, date_code):
             # actual seats free, it's not a match: reporting it "found"
             # anyway would be a false-positive alert for a category that
             # isn't actually bookable here.
-            area = _cheapest_area(s.get("areas"), SEAT_CATEGORY)
-            if SEAT_CATEGORY and not area:
+            # a "seat tier" that is really this session's format ("infinity vision") would match nothing forever
+            tier = "" if all(squash(w) in squash(fmt) for w in _words(SEAT_CATEGORY)) else SEAT_CATEGORY
+            area = _cheapest_area(s.get("areas"), tier)
+            if tier and not area:
                 continue
 
             avail = s.get("avail")
