@@ -132,6 +132,11 @@ def _chat_membership_events(updates):
     return joined, left
 
 
+def _redact(error, token):
+    """requests puts the whole URL - bot token included - into its error text; never let that reach a log."""
+    return str(error).replace(token, "<token>") if token else str(error)
+
+
 def _send_one(token, chat, text):
     """Send (possibly chunked) text to exactly one chat. Never raises.
 
@@ -162,7 +167,7 @@ def _send_one(token, chat, text):
                     ok = False       # malformed or unauthorised: retrying won't help
                     break
             except requests.RequestException as e:
-                print("telegram send failed (chat %s, attempt %d): %s" % (chat, attempt + 1, e))
+                print("telegram send failed (chat %s, attempt %d): %s" % (chat, attempt + 1, _redact(e, token)))
             time.sleep(2 * (attempt + 1))
         else:
             print("GAVE UP sending to chat %s after 5 attempts" % chat)
@@ -231,7 +236,7 @@ def poll_commands(state, wait=0):
             updates = r.json().get("result", []) if r.status_code == 200 else []
             break
         except (requests.RequestException, ValueError) as e:
-            print("could not read telegram commands (attempt %d): %s" % (attempt + 1, e))
+            print("could not read telegram commands (attempt %d): %s" % (attempt + 1, _redact(e, token)))
             time.sleep(2 * (attempt + 1))
     if updates is None:
         return []

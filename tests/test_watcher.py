@@ -133,6 +133,7 @@ def demo():
     demo_alert_text()
     demo_llm_calendar()
     demo_dates_parse()
+    demo_token_redacted()
     demo_llm_fallback_chain()
     demo_llm_providers()
     from tests.test_assistant import demo as demo_assistant
@@ -309,6 +310,14 @@ def demo_dates_parse():
     assert dates.parse("watch 4dx3d 7pm to 11pm, 2 tickets", today) == []
     assert dates.parse("decide 5 things", today) == [] and dates.parse("", today) == []
     assert dates.parse("26 to 28 dec", today) == ["2026-12-28"], "a range is NOT guessed into 26,27,28"
+
+
+def demo_token_redacted():
+    """requests puts the whole URL, bot token included, into its error text - it must never reach a log."""
+    from watcher import telegram
+    fake = "123456:FAKE-token_for_test"
+    text = telegram._redact("Max retries exceeded with url: /bot%s/getUpdates" % fake, fake)
+    assert fake not in text and "<token>" in text
 
 
 def demo_llm_fallback_chain():
